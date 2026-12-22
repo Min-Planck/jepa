@@ -1,0 +1,49 @@
+data_config: "configs/data.yaml"
+output_dir: "outputs/jepa"
+seed: 42
+
+input_layout: "flow_20x256"
+patch_size: [1, 16]
+
+encoder:
+  type: "vit"
+  embed_dim: 192
+  depth: 6
+  num_heads: 6
+  mlp_ratio: 4.0
+
+predictor:
+  embed_dim: 96
+  depth: 4
+  num_heads: 6
+  mlp_ratio: 4.0
+
+masking:
+  strategy: "multi_block"
+  num_targets: 4
+  target_scale: [0.15, 0.20]
+  target_aspect_ratio: [0.75, 1.50]
+  context_scale: [0.85, 1.00]
+  exclude_padding: true
+
+training:
+  epochs: 100
+  batch_size: 128
+  lr: 0.001
+  min_lr: 0.000001
+  warmup_epochs: 10
+  wd_start: 0.04
+  wd_end: 0.40
+  ema_start: 0.996
+  ema_end: 1.0
+  loss_type: "smooth_l1"
+  sigreg_weight: 0.0
+  grad_clip: 1.0
+
+eval:
+  probes: ["nearest_centroid", "linear", "attentive"]
+  linear_last_n_layers: 1
+  linear_epochs: 50
+  linear_lr: 0.01
+  attentive_epochs: 50
+  attentive_lr: 0.003

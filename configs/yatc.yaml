@@ -1,0 +1,33 @@
+data_config: "configs/data.yaml"
+output_dir: "outputs/yatc"
+seed: 42
+
+input_layout: "flow_20x256"
+patch_size: [1, 16]
+
+model:
+  embed_dim: 192
+  depth: 6
+  num_heads: 6
+  decoder_embed_dim: 96
+  decoder_depth: 4
+  decoder_num_heads: 6
+  mlp_ratio: 4.0
+  mask_ratio: 0.90
+
+training:
+  epochs: 100
+  batch_size: 128
+  lr: 0.001
+  min_lr: 0.000001
+  warmup_epochs: 10
+  weight_decay: 0.05
+  grad_clip: 1.0
+
+eval:
+  probes: ["nearest_centroid", "linear", "attentive"]
+  linear_last_n_layers: 1
+  linear_epochs: 50
+  linear_lr: 0.01
+  attentive_epochs: 50
+  attentive_lr: 0.003
