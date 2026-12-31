@@ -378,7 +378,8 @@ def run_all_experiments(
         _validate_manifest_params(manifest, manifest_path, data_cfg)
         print(
             f"Reusing verified manifest {manifest_path} "
-            f"(dataset_hash={manifest.dataset_hash[:12]}...)"
+            f"(dataset_hash={manifest.dataset_hash[:12]}...)",
+            flush=True,
         )
     else:
         manifest = run_prepare_splits(
@@ -389,6 +390,10 @@ def run_all_experiments(
 
     combined_summary: list[dict] = []
     for algo_name, algo_cfg_path in enabled_algos:
+        print(
+            f"=== [run-all] {algo_name} (fold={fold_sel}, device={device_sel}) ===",
+            flush=True,
+        )
         algo_out_dir = output_dir / algo_name
         if algo_name in SSL_METHODS:
             if use_resume:
@@ -419,7 +424,8 @@ def run_all_experiments(
             else:
                 print(
                     f"[{algo_name}] all requested folds {selected_folds} have valid checkpoints; "
-                    "skipping pretrain"
+                    "skipping pretrain",
+                    flush=True,
                 )
 
         _, algo_summary = run_evaluate(
@@ -435,5 +441,5 @@ def run_all_experiments(
         combined_summary.extend(algo_summary)
 
     _write_summaries_atomic(output_dir, combined_summary)
-    print("\n" + _format_markdown_table(combined_summary))
+    print("\n" + _format_markdown_table(combined_summary), flush=True)
     return combined_summary

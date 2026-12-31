@@ -456,6 +456,7 @@ def run_evaluate(
         print(
             f"[{row['method']} | {row['probe']} | ratio={row['ratio']:.2f}] "
             f"acc={row['accuracy_mean']:.4f}+/-{row['accuracy_std']:.4f} "
-            f"macro_f1={row['macro_f1_mean']:.4f}+/-{row['macro_f1_std']:.4f}{quic_part}"
+            f"macro_f1={row['macro_f1_mean']:.4f}+/-{row['macro_f1_std']:.4f}{quic_part}",
+            flush=True,
         )
     return all_records, summary

@@ -42,6 +42,7 @@ def run_prepare_splits(
         f"Saved manifest to {out} | raw={stats.n_raw_flows} dedup={stats.n_dedup_flows} "
         f"exact_removed={stats.n_exact_duplicates_removed} "
         f"conflicting_removed={stats.n_conflicting_flows_removed} "
-        f"folds={manifest.n_folds} ratios={manifest.ratios} draws={manifest.n_draws}"
+        f"folds={manifest.n_folds} ratios={manifest.ratios} draws={manifest.n_draws}",
+        flush=True,
     )
     return manifest

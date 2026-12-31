@@ -771,6 +771,9 @@ def test_run_all_selective_execution_and_summary_outputs(
     assert "| method | probe | ratio | n_runs | accuracy | macro_f1 |" in stdout
     assert "| jepa |" in stdout
     assert "| vit_randinit |" in stdout
+    assert "=== [run-all] classical (fold=0, device=cpu) ===" in stdout
+    assert "=== [run-all] vit_randinit (fold=0, device=cpu) ===" in stdout
+    assert "=== [run-all] jepa (fold=0, device=cpu) ===" in stdout
 
 
 def test_run_all_resume_reuses_manifest_and_checkpoints_and_rejects_mismatch(
@@ -1288,3 +1291,127 @@ def test_main_py_bootstraps_src_without_editable_install(tmp_path: Path) -> None
     )
     assert proc.returncode == 0, proc.stderr
     assert "usage: jepa-etc" in proc.stdout
+
+
+def test_pretrain_per_epoch_monitoring_and_log_every(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = _write_synthetic_project(tmp_path)
+    capsys.readouterr()
+
+    # Default log_every=1 across JEPA, YaTC, and ET-BERT (2 epochs).
+    jepa_out = tmp_path / "mon_jepa"
+    run_pretrain(
+        "jepa",
+        paths["jepa_cfg"],
+        fold_arg="0",
+        device_arg="cpu",
+        epochs_override=2,
+        output_dir_override=str(jepa_out),
+    )
+    jepa_out_text = capsys.readouterr().out
+    assert "[JEPA fold 0] starting pretrain |" in jepa_out_text
+    for token in (
+        "epoch 1/2",
+        "epoch 2/2",
+        "loss=",
+        "pred=",
+        "sigreg=",
+        "std=",
+        "min=",
+        "eff_rank=",
+        "cos=",
+        "lr=",
+        "wd=",
+        "ema=",
+        "saved ",
+    ):
+        assert token in jepa_out_text
+    jepa_history = json.loads((jepa_out / "jepa_fold0_history.json").read_text(encoding="utf-8"))
+    assert len(jepa_history) == 2
+    assert {
+        "epoch",
+        "loss",
+        "pred_loss",
+        "sigreg_loss",
+        "embed_std_mean",
+        "embed_std_min",
+        "effective_rank",
+        "cosine_sim_mean",
+        "lr",
+        "wd",
+        "ema",
+        "epoch_sec",
+    }.issubset(jepa_history[0].keys())
+    assert jepa_history[0]["epoch_sec"] >= 0.0
+
+    yatc_out = tmp_path / "mon_yatc"
+    run_pretrain(
+        "yatc",
+        paths["yatc_cfg"],
+        fold_arg="0",
+        device_arg="cpu",
+        epochs_override=2,
+        output_dir_override=str(yatc_out),
+    )
+    yatc_out_text = capsys.readouterr().out
+    assert "[YaTC fold 0] starting pretrain |" in yatc_out_text
+    for token in ("epoch 1/2", "epoch 2/2", "loss=", "lr=", "saved "):
+        assert token in yatc_out_text
+    yatc_ckpt = torch.load(yatc_out / "yatc_fold0.pt", map_location="cpu", weights_only=True)
+    assert {"epoch", "loss", "lr", "epoch_sec"}.issubset(yatc_ckpt["history"][0].keys())
+
+    et_out = tmp_path / "mon_et"
+    run_pretrain(
+        "et_bert",
+        paths["et_cfg"],
+        fold_arg="0",
+        device_arg="cpu",
+        epochs_override=2,
+        output_dir_override=str(et_out),
+    )
+    et_out_text = capsys.readouterr().out
+    assert "[ET-BERT fold 0] starting pretrain |" in et_out_text
+    for token in ("epoch 1/2", "epoch 2/2", "loss=", "lr=", "saved "):
+        assert token in et_out_text
+    et_ckpt = torch.load(et_out / "et_bert_fold0.pt", map_location="cpu", weights_only=True)
+    assert {"epoch", "loss", "lr", "epoch_sec"}.issubset(et_ckpt["history"][0].keys())
+
+    # log_every=2 on 4 epochs logs epochs 1, 2, and 4 (omitting 3).
+    jepa_cfg = yaml.safe_load(paths["jepa_cfg"].read_text(encoding="utf-8"))
+    jepa_cfg["training"]["log_every"] = 2
+    jepa_log2_cfg = tmp_path / "jepa_log2.yaml"
+    jepa_log2_cfg.write_text(yaml.safe_dump(jepa_cfg), encoding="utf-8")
+    jepa_log2_out = tmp_path / "mon_jepa_log2"
+    run_pretrain(
+        "jepa",
+        jepa_log2_cfg,
+        fold_arg="0",
+        device_arg="cpu",
+        epochs_override=4,
+        output_dir_override=str(jepa_log2_out),
+    )
+    log2_text = capsys.readouterr().out
+    assert "epoch 1/4" in log2_text
+    assert "epoch 2/4" in log2_text
+    assert "epoch 3/4" not in log2_text
+    assert "epoch 4/4" in log2_text
+    log2_history = json.loads(
+        (jepa_log2_out / "jepa_fold0_history.json").read_text(encoding="utf-8")
+    )
+    assert [row["epoch"] for row in log2_history] == [1, 2, 3, 4]
+
+    # Invalid log_every values fail loudly at validation boundary.
+    for bad_val in (0, -1, True, 1.5):
+        bad_cfg = yaml.safe_load(paths["jepa_cfg"].read_text(encoding="utf-8"))
+        bad_cfg["training"]["log_every"] = bad_val
+        bad_cfg_path = tmp_path / "jepa_bad_log_every.yaml"
+        bad_cfg_path.write_text(yaml.safe_dump(bad_cfg), encoding="utf-8")
+        with pytest.raises(ValueError, match="log_every"):
+            run_pretrain(
+                "jepa",
+                bad_cfg_path,
+                fold_arg="0",
+                device_arg="cpu",
+                output_dir_override=str(tmp_path / "mon_bad"),
+            )
