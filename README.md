@@ -20,12 +20,15 @@ Run commands directly via `.venv\Scripts\python.exe main.py ...` (or activate wi
 
 ### Google Colab / Remote GPU
 
-Install without build isolation so pip keeps the pre-installed GPU PyTorch build instead of replacing it:
+Install `tokenizers<1.0` and install the package with `--no-deps` so pip keeps Colab's pre-installed GPU PyTorch build while still resolving `hatchling` cleanly in its build environment:
 
 ```bash
 git clone <repo-url> jepa && cd jepa
-pip install -e . --no-build-isolation
+!pip install -q "tokenizers>=0.19,<1.0"
+!pip install -q -e . --no-deps
 ```
+
+`python main.py ...` also auto-adds `src/` to `sys.path`, so running `!python main.py run-all` directly works after installing `tokenizers<1.0` even without an editable install.
 
 Mount Google Drive in Colab and write the manifest, checkpoints, and summaries directly to Drive using `--feather`, `--manifest`, and `--output-dir` so runs survive session resets:
 

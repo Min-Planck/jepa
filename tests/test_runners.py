@@ -3,6 +3,8 @@ from __future__ import annotations
 import csv
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -1260,3 +1262,29 @@ def test_run_all_summaries_atomic_rejects_nan_without_partial_writes(tmp_path: P
     assert json_path.read_text(encoding="utf-8") == orig_json
     assert csv_path.read_text(encoding="utf-8") == orig_csv
     assert list(out_dir.glob("*.tmp")) == []
+
+
+def test_main_py_bootstraps_src_without_editable_install(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    src_dir = (repo_root / "src").resolve()
+    main_py = repo_root / "main.py"
+    script = (
+        "import runpy, sys\n"
+        "from pathlib import Path\n"
+        f"src = Path({str(src_dir)!r}).resolve()\n"
+        "sys.path[:] = [p for p in sys.path if not p or Path(p).resolve() != src]\n"
+        "for name in list(sys.modules):\n"
+        "    if name == 'jepa_etc' or name.startswith('jepa_etc.'):\n"
+        "        del sys.modules[name]\n"
+        f"sys.argv = [{str(main_py)!r}, '--help']\n"
+        f"runpy.run_path({str(main_py)!r}, run_name='__main__')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "usage: jepa-etc" in proc.stdout
