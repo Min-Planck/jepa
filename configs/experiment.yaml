@@ -1,0 +1,22 @@
+data_config: "configs/data.yaml"
+output_dir: "outputs/experiment"
+fold: "all"
+device: "auto"
+resume: true
+
+algorithms:
+  classical:
+    enabled: true
+    config: "configs/classical.yaml"
+  vit_randinit:
+    enabled: true
+    config: "configs/jepa.yaml"
+  jepa:
+    enabled: true
+    config: "configs/jepa.yaml"
+  yatc:
+    enabled: true
+    config: "configs/yatc.yaml"
+  et_bert:
+    enabled: true
+    config: "configs/et_bert.yaml"

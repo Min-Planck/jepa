@@ -41,4 +41,6 @@ def parse_fold_selection(fold_arg: str, n_folds: int) -> list[int]:
     for f in selected:
         if not (0 <= f < n_folds):
             raise ValueError(f"Fold {f} out of range [0, {n_folds - 1}]")
+    if len(set(selected)) != len(selected):
+        raise ValueError(f"Duplicate fold indices in selection: {fold_arg!r}")
     return selected

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import shutil
 from pathlib import Path
@@ -11,8 +12,9 @@ import torch
 import yaml
 
 from jepa_etc.cli import main as cli_main
+from jepa_etc.runners import run_all_experiments
 from jepa_etc.runners.config_utils import parse_fold_selection
-from jepa_etc.runners.evaluate import run_evaluate
+from jepa_etc.runners.evaluate import _validate_checkpoint_provenance, run_evaluate
 from jepa_etc.runners.export_upstream import run_export_upstream
 from jepa_etc.runners.pretrain import (
     _build_adamw_param_groups,
@@ -640,9 +642,621 @@ def test_cli_repeated_feather_accumulates_all_subcommands() -> None:
         ["pretrain", "--method", "jepa", "--config", "configs/jepa.yaml"],
         ["evaluate", "--method", "jepa", "--config", "configs/jepa.yaml"],
         ["export-upstream", "--format", "yatc_mfr"],
+        ["run-all"],
     ]
     for base in cases:
         args = parser.parse_args(
             [*base, "--feather", "f0.feather", "--feather", "f1.feather", "--feather", "f2.feather"]
         )
         assert args.feather == ["f0.feather", "f1.feather", "f2.feather"]
+
+
+def _write_experiment_cfg(
+    tmp_path: Path,
+    paths: dict[str, Path],
+    *,
+    enabled_map: dict[str, bool] | None = None,
+    resume: object = True,
+    fold: str = "0",
+    device: str = "cpu",
+    output_dir: Path | None = None,
+    manifest_path: Path | None = None,
+) -> Path:
+    classical_cfg_path = tmp_path / "classical.yaml"
+    if not classical_cfg_path.exists():
+        classical_cfg_path.write_text(
+            yaml.safe_dump(
+                {
+                    "data_config": str(paths["data_cfg"]),
+                    "output_dir": str(tmp_path / "default_classical"),
+                    "seed": 42,
+                    "feature_mode": "lengths",
+                    "random_forest": {"n_estimators": 5, "n_jobs": 1},
+                    "label_spreading": {"kernel": "knn", "n_neighbors": 3, "max_iter": 10},
+                }
+            ),
+            encoding="utf-8",
+        )
+    flags = {
+        "classical": False,
+        "vit_randinit": False,
+        "jepa": True,
+        "yatc": False,
+        "et_bert": False,
+    }
+    if enabled_map is not None:
+        flags.update(enabled_map)
+    cfg_map = {
+        "classical": str(classical_cfg_path),
+        "vit_randinit": str(paths["jepa_cfg"]),
+        "jepa": str(paths["jepa_cfg"]),
+        "yatc": str(paths["yatc_cfg"]),
+        "et_bert": str(paths["et_cfg"]),
+    }
+    payload: dict = {
+        "data_config": str(paths["data_cfg"]),
+        "output_dir": str(output_dir or (tmp_path / "exp_out")),
+        "fold": fold,
+        "device": device,
+        "resume": resume,
+        "algorithms": {name: {"enabled": flags[name], "config": cfg_map[name]} for name in cfg_map},
+    }
+    if manifest_path is not None:
+        payload["manifest_path"] = str(manifest_path)
+    exp_cfg_path = tmp_path / "experiment.yaml"
+    exp_cfg_path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+    return exp_cfg_path
+
+
+def test_run_all_selective_execution_and_summary_outputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = _write_synthetic_project(tmp_path)
+    out_dir = tmp_path / "exp_selective"
+    exp_cfg = _write_experiment_cfg(
+        tmp_path,
+        paths,
+        enabled_map={
+            "classical": True,
+            "vit_randinit": True,
+            "jepa": True,
+            "yatc": False,
+            "et_bert": False,
+        },
+        fold="0",
+        output_dir=out_dir,
+    )
+
+    summary = run_all_experiments(exp_cfg)
+    stdout = capsys.readouterr().out
+
+    assert (out_dir / "splits.json").is_file()
+    assert (out_dir / "classical" / "classical_fold_0_summary.json").is_file()
+    assert (out_dir / "vit_randinit" / "vit_randinit_fold_0_summary.json").is_file()
+    assert (out_dir / "jepa" / "jepa_fold0.pt").is_file()
+    assert (out_dir / "jepa" / "jepa_fold_0_summary.json").is_file()
+    assert not (out_dir / "yatc").exists()
+    assert not (out_dir / "et_bert").exists()
+
+    methods = {row["method"] for row in summary}
+    assert methods == {"random_forest", "label_spreading", "vit_randinit", "jepa"}
+
+    json_summary = json.loads((out_dir / "all_methods_summary.json").read_text(encoding="utf-8"))
+    assert json_summary == summary
+    assert not (out_dir / "all_methods_summary.json.tmp").exists()
+
+    with (out_dir / "all_methods_summary.csv").open(encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == [
+            "method",
+            "probe",
+            "ratio",
+            "n_runs",
+            "accuracy_mean",
+            "accuracy_std",
+            "macro_f1_mean",
+            "macro_f1_std",
+            "quic_accuracy_mean",
+            "quic_accuracy_std",
+            "quic_macro_f1_mean",
+            "quic_macro_f1_std",
+        ]
+        csv_rows = list(reader)
+    assert len(csv_rows) == len(summary)
+    assert {r["method"] for r in csv_rows} == methods
+    assert not (out_dir / "all_methods_summary.csv.tmp").exists()
+
+    assert "| method | probe | ratio | n_runs | accuracy | macro_f1 |" in stdout
+    assert "| jepa |" in stdout
+    assert "| vit_randinit |" in stdout
+
+
+def test_run_all_resume_reuses_manifest_and_checkpoints_and_rejects_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jepa_etc.runners.run_all as run_all_mod
+
+    paths = _write_synthetic_project(tmp_path)
+    out_dir = tmp_path / "exp_resume"
+    exp_cfg = _write_experiment_cfg(
+        tmp_path,
+        paths,
+        enabled_map={"jepa": True},
+        fold="0",
+        resume=True,
+        output_dir=out_dir,
+    )
+
+    run_all_experiments(exp_cfg)
+    manifest_path = out_dir / "splits.json"
+    ckpt0_path = out_dir / "jepa" / "jepa_fold0.pt"
+    manifest_mtime = manifest_path.stat().st_mtime_ns
+    ckpt0_mtime = ckpt0_path.stat().st_mtime_ns
+
+    pretrain_calls: list[str] = []
+    prepare_calls: list[str] = []
+    real_pretrain = run_all_mod.run_pretrain
+    real_prepare = run_all_mod.run_prepare_splits
+
+    def _spy_pretrain(*args, **kwargs):
+        pretrain_calls.append(kwargs["fold_arg"])
+        return real_pretrain(*args, **kwargs)
+
+    def _spy_prepare(*args, **kwargs):
+        prepare_calls.append(str(kwargs.get("manifest_override")))
+        return real_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(run_all_mod, "run_pretrain", _spy_pretrain)
+    monkeypatch.setattr(run_all_mod, "run_prepare_splits", _spy_prepare)
+
+    # Full cache hit: skips both prepare-splits and pretrain.
+    run_all_experiments(exp_cfg)
+    assert prepare_calls == []
+    assert pretrain_calls == []
+    assert manifest_path.stat().st_mtime_ns == manifest_mtime
+    assert ckpt0_path.stat().st_mtime_ns == ckpt0_mtime
+
+    # Partial resume: fold 0 cached, only fold 1 is pretrained.
+    run_all_experiments(exp_cfg, fold_arg="0,1")
+    assert prepare_calls == []
+    assert pretrain_calls == ["1"]
+    assert ckpt0_path.stat().st_mtime_ns == ckpt0_mtime
+    assert (out_dir / "jepa" / "jepa_fold1.pt").is_file()
+
+    # Mismatched checkpoint provenance fails loudly on resume.
+    orig_ckpt = torch.load(ckpt0_path, map_location="cpu", weights_only=True)
+    for field, bad_val, match in [
+        ("method", "yatc", "method"),
+        ("fold_id", 1, "fold_id"),
+        ("dataset_hash", "0" * 64, "dataset_hash"),
+    ]:
+        torch.save({**orig_ckpt, field: bad_val}, ckpt0_path)
+        with pytest.raises(ValueError, match=match):
+            run_all_experiments(exp_cfg, fold_arg="0")
+    torch.save(orig_ckpt, ckpt0_path)
+
+    # Mismatched manifest dataset_hash fails loudly on resume.
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["dataset_hash"] = "f" * 64
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="hash"):
+        run_all_experiments(exp_cfg, fold_arg="0")
+
+
+def test_run_all_boundary_validation(tmp_path: Path) -> None:
+    paths = _write_synthetic_project(tmp_path)
+    out_dir = tmp_path / "exp_invalid"
+    base_cfg = yaml.safe_load(
+        _write_experiment_cfg(tmp_path, paths, output_dir=out_dir).read_text(encoding="utf-8")
+    )
+
+    def _run_with(mutated: dict, match: str) -> None:
+        p = tmp_path / "bad_exp.yaml"
+        p.write_text(yaml.safe_dump(mutated), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            run_all_experiments(p)
+
+    _run_with({**base_cfg, "algorithms": ["jepa"]}, "algorithms")
+    _run_with(
+        {
+            **base_cfg,
+            "algorithms": {
+                **base_cfg["algorithms"],
+                "unknown_algo": {"enabled": True, "config": "x"},
+            },
+        },
+        "unknown_algo",
+    )
+    _run_with(
+        {**base_cfg, "algorithms": {**base_cfg["algorithms"], "jepa": "configs/jepa.yaml"}},
+        "jepa",
+    )
+    for bad_enabled in (1, "true", None):
+        _run_with(
+            {
+                **base_cfg,
+                "algorithms": {
+                    **base_cfg["algorithms"],
+                    "jepa": {"enabled": bad_enabled, "config": str(paths["jepa_cfg"])},
+                },
+            },
+            "enabled",
+        )
+    for bad_config in ("", "   ", 123, None):
+        _run_with(
+            {
+                **base_cfg,
+                "algorithms": {
+                    **base_cfg["algorithms"],
+                    "jepa": {"enabled": True, "config": bad_config},
+                },
+            },
+            "config",
+        )
+    all_disabled = {k: {**v, "enabled": False} for k, v in base_cfg["algorithms"].items()}
+    _run_with(
+        {**base_cfg, "algorithms": all_disabled}, "No algorithms enabled in experiment config"
+    )
+    _run_with({**base_cfg, "resume": "yes"}, "resume")
+    _run_with({**base_cfg, "resume": 1}, "resume")
+
+
+def test_cli_run_all_multi_feather_overrides_and_no_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jepa_etc.runners.run_all as run_all_mod
+
+    paths = _write_synthetic_project(tmp_path)
+    parts_dir = tmp_path / "exp_parts"
+    parts_dir.mkdir()
+    rng = np.random.default_rng(11)
+    cols = [f"b{i}" for i in range(32)]
+    feather_files: list[Path] = []
+    for part_idx, lbl in enumerate((0, 1, 2)):
+        rows = []
+        for fid in range(1, 9):
+            for p in range(6):
+                vals = rng.integers(1, 255, size=32, dtype=np.uint8)
+                vals[0] = np.uint8(lbl * 60 + 10)
+                vals[1] = np.uint8(p + 1)
+                rows.append(
+                    {
+                        "flow_id": fid,
+                        "Label": lbl,
+                        **{c: float(vals[i]) for i, c in enumerate(cols)},
+                    }
+                )
+        fp = parts_dir / f"part_{part_idx}.feather"
+        pd.DataFrame(rows).to_feather(fp)
+        feather_files.append(fp)
+
+    out_dir = tmp_path / "cli_exp_out"
+    exp_cfg = _write_experiment_cfg(
+        tmp_path,
+        paths,
+        enabled_map={"jepa": True},
+        fold="0,1",
+        resume=True,
+        output_dir=tmp_path / "unused_out",
+    )
+
+    cli_main(
+        [
+            "run-all",
+            "--config",
+            str(exp_cfg),
+            "--feather",
+            str(feather_files[0]),
+            str(feather_files[1]),
+            "--feather",
+            str(feather_files[2]),
+            "--fold",
+            "0",
+            "--epochs",
+            "1",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert not (tmp_path / "unused_out").exists()
+    assert (out_dir / "splits.json").is_file()
+    assert (out_dir / "jepa" / "jepa_fold0.pt").is_file()
+    assert not (out_dir / "jepa" / "jepa_fold1.pt").exists()
+    assert (out_dir / "all_methods_summary.json").is_file()
+    assert (out_dir / "all_methods_summary.csv").is_file()
+
+    # --no-resume must re-run prepare-splits and pretrain even when artifacts exist.
+    calls: list[str] = []
+    real_prepare = run_all_mod.run_prepare_splits
+    real_pretrain = run_all_mod.run_pretrain
+
+    def _spy_prepare(*args, **kwargs):
+        calls.append("prepare")
+        return real_prepare(*args, **kwargs)
+
+    def _spy_pretrain(*args, **kwargs):
+        calls.append("pretrain")
+        return real_pretrain(*args, **kwargs)
+
+    monkeypatch.setattr(run_all_mod, "run_prepare_splits", _spy_prepare)
+    monkeypatch.setattr(run_all_mod, "run_pretrain", _spy_pretrain)
+
+    cli_main(
+        [
+            "run-all",
+            "--config",
+            str(exp_cfg),
+            "--feather",
+            str(feather_files[0]),
+            str(feather_files[1]),
+            str(feather_files[2]),
+            "--fold",
+            "0",
+            "--epochs",
+            "1",
+            "--device",
+            "cpu",
+            "--output-dir",
+            str(out_dir),
+            "--no-resume",
+        ]
+    )
+    assert calls == ["prepare", "pretrain"]
+
+
+def test_run_all_propagates_data_config_override(tmp_path: Path) -> None:
+    paths = _write_synthetic_project(tmp_path)
+    override_data_cfg = yaml.safe_load(paths["data_cfg"].read_text(encoding="utf-8"))
+    override_data_cfg["quic_labels"] = [9, 10]
+    override_data_cfg_path = tmp_path / "data_override.yaml"
+    override_data_cfg_path.write_text(yaml.safe_dump(override_data_cfg), encoding="utf-8")
+
+    # Point algo data_config at a nonexistent file to prove both pretrain and evaluate use override.
+    jepa_cfg = yaml.safe_load(paths["jepa_cfg"].read_text(encoding="utf-8"))
+    jepa_cfg["data_config"] = str(tmp_path / "missing_data.yaml")
+    jepa_override_cfg = tmp_path / "jepa_override.yaml"
+    jepa_override_cfg.write_text(yaml.safe_dump(jepa_cfg), encoding="utf-8")
+
+    out_dir = tmp_path / "exp_data_override"
+    exp_cfg_path = _write_experiment_cfg(
+        tmp_path,
+        paths,
+        enabled_map={"jepa": True},
+        fold="0",
+        output_dir=out_dir,
+    )
+    exp_cfg = yaml.safe_load(exp_cfg_path.read_text(encoding="utf-8"))
+    exp_cfg["data_config"] = str(override_data_cfg_path)
+    exp_cfg["algorithms"]["jepa"]["config"] = str(jepa_override_cfg)
+    exp_cfg_path.write_text(yaml.safe_dump(exp_cfg), encoding="utf-8")
+
+    summary = run_all_experiments(exp_cfg_path)
+    assert summary
+    assert all("quic_macro_f1_mean" not in row for row in summary)
+
+
+def test_run_all_resume_rejects_epochs_config_and_input_shape_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jepa_etc.runners.run_all as run_all_mod
+
+    paths = _write_synthetic_project(tmp_path)
+    out_dir = tmp_path / "exp_cfg_drift"
+    exp_cfg = _write_experiment_cfg(
+        tmp_path,
+        paths,
+        enabled_map={"jepa": True},
+        fold="0",
+        resume=True,
+        output_dir=out_dir,
+    )
+
+    run_all_experiments(exp_cfg, epochs_override=1)
+
+    eval_called = False
+    real_eval = run_all_mod.run_evaluate
+
+    def _spy_eval(*args, **kwargs):
+        nonlocal eval_called
+        eval_called = True
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(run_all_mod, "run_evaluate", _spy_eval)
+
+    # Resuming with changed --epochs must fail loudly with guidance.
+    with pytest.raises(ValueError, match="--no-resume.*--output-dir"):
+        run_all_experiments(exp_cfg, epochs_override=2)
+    assert not eval_called
+
+    # Resuming after changing sigreg_weight in YAML must fail loudly.
+    jepa_cfg = yaml.safe_load(paths["jepa_cfg"].read_text(encoding="utf-8"))
+    orig_sigreg = jepa_cfg["training"]["sigreg_weight"]
+    jepa_cfg["training"]["sigreg_weight"] = 0.25
+    paths["jepa_cfg"].write_text(yaml.safe_dump(jepa_cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="--no-resume"):
+        run_all_experiments(exp_cfg, epochs_override=1)
+    assert not eval_called
+    jepa_cfg["training"]["sigreg_weight"] = orig_sigreg
+    paths["jepa_cfg"].write_text(yaml.safe_dump(jepa_cfg), encoding="utf-8")
+
+    # Resuming with tampered input_shape must be caught before run_evaluate.
+    ckpt_path = out_dir / "jepa" / "jepa_fold0.pt"
+    orig_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    torch.save({**orig_ckpt, "input_shape": [40, 40]}, ckpt_path)
+    with pytest.raises(ValueError, match="input_shape"):
+        run_all_experiments(exp_cfg, epochs_override=1)
+    assert not eval_called
+
+
+def test_run_all_resume_rejects_manifest_split_param_drift(tmp_path: Path) -> None:
+    paths = _write_synthetic_project(tmp_path)
+    out_dir = tmp_path / "exp_manifest_drift"
+    exp_cfg = _write_experiment_cfg(
+        tmp_path,
+        paths,
+        enabled_map={"jepa": True},
+        fold="0",
+        resume=True,
+        output_dir=out_dir,
+    )
+    run_all_experiments(exp_cfg)
+    orig_data_cfg = yaml.safe_load(paths["data_cfg"].read_text(encoding="utf-8"))
+
+    for field, bad_val in [("n_draws", 2), ("seed", 999)]:
+        mutated = {**orig_data_cfg, field: bad_val}
+        paths["data_cfg"].write_text(yaml.safe_dump(mutated), encoding="utf-8")
+        with pytest.raises(ValueError, match="--no-resume|--manifest"):
+            run_all_experiments(exp_cfg)
+    paths["data_cfg"].write_text(yaml.safe_dump(orig_data_cfg), encoding="utf-8")
+
+
+def test_run_all_et_bert_resume_catches_missing_tokenizer_and_bad_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jepa_etc.runners.run_all as run_all_mod
+
+    paths = _write_synthetic_project(tmp_path)
+    out_dir = tmp_path / "exp_et_bert"
+    exp_cfg = _write_experiment_cfg(
+        tmp_path,
+        paths,
+        enabled_map={"jepa": False, "et_bert": True},
+        fold="0",
+        resume=True,
+        output_dir=out_dir,
+    )
+    summary = run_all_experiments(exp_cfg)
+    assert {r["method"] for r in summary} == {"et_bert"}
+
+    eval_called = False
+    real_eval = run_all_mod.run_evaluate
+
+    def _spy_eval(*args, **kwargs):
+        nonlocal eval_called
+        eval_called = True
+        return real_eval(*args, **kwargs)
+
+    monkeypatch.setattr(run_all_mod, "run_evaluate", _spy_eval)
+
+    ckpt_path = out_dir / "et_bert" / "et_bert_fold0.pt"
+    tok_path = out_dir / "et_bert" / "et_bert_fold0_tokenizer.json"
+    orig_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+
+    for bad_patch, match in [
+        ({"state_dict": "bad"}, "state_dict"),
+        ({"vocab_size": True}, "vocab_size"),
+        ({"special_ids": []}, "special_ids"),
+    ]:
+        torch.save({**orig_ckpt, **bad_patch}, ckpt_path)
+        with pytest.raises(ValueError, match=match):
+            run_all_experiments(exp_cfg)
+        assert not eval_called
+    torch.save(orig_ckpt, ckpt_path)
+
+    tok_path.unlink()
+    with pytest.raises(FileNotFoundError, match="Tokenizer file not found"):
+        run_all_experiments(exp_cfg)
+    assert not eval_called
+
+
+def test_run_all_upfront_boundary_checks_and_bool_fold_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jepa_etc.runners.run_all as run_all_mod
+
+    paths = _write_synthetic_project(tmp_path)
+    out_dir = tmp_path / "should_not_exist"
+    exp_cfg = _write_experiment_cfg(
+        tmp_path,
+        paths,
+        enabled_map={"jepa": True},
+        fold="0",
+        output_dir=out_dir,
+    )
+
+    def _fail_disk(*_args, **_kwargs):
+        raise AssertionError("Disk/data loader should not be touched on invalid arguments")
+
+    monkeypatch.setattr(run_all_mod, "load_feather_flows", _fail_disk)
+    monkeypatch.setattr(run_all_mod, "run_prepare_splits", _fail_disk)
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        parse_fold_selection("0,0", 5)
+
+    for kwargs, match in [
+        ({"output_dir_override": ""}, "output_dir"),
+        ({"output_dir_override": "   "}, "output_dir"),
+        ({"manifest_override": ""}, "manifest"),
+        ({"manifest_override": "   "}, "manifest"),
+        ({"fold_arg": "0,0"}, "Duplicate"),
+        ({"fold_arg": "99"}, "out of range"),
+        ({"device_arg": "bogus"}, "device"),
+        ({"epochs_override": True}, "epochs"),
+        ({"epochs_override": 0}, "epochs"),
+        ({"resume_override": "yes"}, "resume"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            run_all_experiments(exp_cfg, **kwargs)
+    assert not out_dir.exists()
+
+    # Missing feather_path in data_config must raise ValueError, not KeyError.
+    no_feather_cfg = yaml.safe_load(paths["data_cfg"].read_text(encoding="utf-8"))
+    no_feather_cfg.pop("feather_path")
+    no_feather_path = tmp_path / "data_no_feather.yaml"
+    no_feather_path.write_text(yaml.safe_dump(no_feather_cfg), encoding="utf-8")
+    exp_no_feather = yaml.safe_load(exp_cfg.read_text(encoding="utf-8"))
+    exp_no_feather["data_config"] = str(no_feather_path)
+    exp_no_feather_path = tmp_path / "exp_no_feather.yaml"
+    exp_no_feather_path.write_text(yaml.safe_dump(exp_no_feather), encoding="utf-8")
+    with pytest.raises(ValueError, match="feather_path"):
+        run_all_experiments(exp_no_feather_path)
+
+    # Boolean epochs in SSL algo YAML must fail upfront when epochs_override is None.
+    bad_jepa = yaml.safe_load(paths["jepa_cfg"].read_text(encoding="utf-8"))
+    bad_jepa["training"]["epochs"] = True
+    bad_jepa_path = tmp_path / "jepa_bad_epochs.yaml"
+    bad_jepa_path.write_text(yaml.safe_dump(bad_jepa), encoding="utf-8")
+    exp_bad_epochs = yaml.safe_load(exp_cfg.read_text(encoding="utf-8"))
+    exp_bad_epochs["algorithms"]["jepa"]["config"] = str(bad_jepa_path)
+    exp_bad_epochs_path = tmp_path / "exp_bad_epochs.yaml"
+    exp_bad_epochs_path.write_text(yaml.safe_dump(exp_bad_epochs), encoding="utf-8")
+    with pytest.raises(ValueError, match="epochs"):
+        run_all_experiments(exp_bad_epochs_path)
+
+    # Strict int check rejects bool fold_id even though False == 0 in Python.
+    with pytest.raises(ValueError, match="fold_id"):
+        _validate_checkpoint_provenance(
+            {"method": "jepa", "fold_id": False, "dataset_hash": "a" * 64},
+            method="jepa",
+            fold_id=0,
+            dataset_hash="a" * 64,
+        )
+
+
+def test_run_all_summaries_atomic_rejects_nan_without_partial_writes(tmp_path: Path) -> None:
+    from jepa_etc.runners.run_all import _write_summaries_atomic
+
+    out_dir = tmp_path / "summary_out"
+    good_row = {
+        "method": "jepa",
+        "probe": "linear",
+        "ratio": 0.5,
+        "n_runs": 1,
+        "accuracy_mean": 0.5,
+        "accuracy_std": 0.0,
+        "macro_f1_mean": 0.5,
+        "macro_f1_std": 0.0,
+    }
+    json_path, csv_path = _write_summaries_atomic(out_dir, [good_row])
+    orig_json = json_path.read_text(encoding="utf-8")
+    orig_csv = csv_path.read_text(encoding="utf-8")
+
+    bad_row = {**good_row, "macro_f1_mean": float("nan")}
+    with pytest.raises(ValueError):
+        _write_summaries_atomic(out_dir, [bad_row])
+
+    assert json_path.read_text(encoding="utf-8") == orig_json
+    assert csv_path.read_text(encoding="utf-8") == orig_csv
+    assert list(out_dir.glob("*.tmp")) == []

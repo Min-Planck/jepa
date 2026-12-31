@@ -60,6 +60,47 @@ Default path: `data/flows.feather` (configured in [configs/data.yaml](configs/da
 
 Invoke the CLI via `python main.py <command>` (Windows PowerShell: `.venv\Scripts\python.exe main.py <command>`) or `jepa-etc <command>` when the environment is activated.
 
+### Run Full Pipeline (`run-all`)
+
+Toggle algorithms (`classical`, `vit_randinit`, `jepa`, `yatc`, `et_bert`) via `enabled: true/false` in [configs/experiment.yaml](configs/experiment.yaml):
+
+```yaml
+data_config: "configs/data.yaml"
+output_dir: "outputs/experiment"
+fold: "all"
+device: "auto"
+resume: true
+
+algorithms:
+  classical:
+    enabled: true
+    config: "configs/classical.yaml"
+  vit_randinit:
+    enabled: true
+    config: "configs/jepa.yaml"
+  jepa:
+    enabled: true
+    config: "configs/jepa.yaml"
+  yatc:
+    enabled: true
+    config: "configs/yatc.yaml"
+  et_bert:
+    enabled: true
+    config: "configs/et_bert.yaml"
+```
+
+```powershell
+.venv\Scripts\python.exe main.py run-all --config configs/experiment.yaml
+```
+
+Override defaults from the CLI as needed (for example, on Colab/Drive or for a quick smoke test):
+
+```bash
+python main.py run-all --config configs/experiment.yaml --feather data/f1.feather data/f2.feather --fold 0 --epochs 1 --device cuda --output-dir /content/drive/MyDrive/jepa/outputs/experiment
+```
+
+With `resume: true` (the default), `run-all` validates and reuses an existing `splits.json` manifest (`{output_dir}/splits.json` unless `--manifest` or `manifest_path` is set) and skips SSL pre-training for folds whose checkpoint already exists and matches `(method, fold_id, dataset_hash)`. Pass `--no-resume` to regenerate splits and retrain all requested folds. Each enabled algorithm writes to `{output_dir}/{algorithm}/` (so `jepa` and `vit_randinit` stay isolated even when sharing `configs/jepa.yaml`), and `run-all` writes combined summaries to `{output_dir}/all_methods_summary.json` and `{output_dir}/all_methods_summary.csv` and prints a Markdown table to stdout.
+
 ### 1. Freeze Fold Splits
 
 ```powershell
@@ -112,8 +153,9 @@ Use `--epochs N` for short smoke tests or `--fold 0` / `--fold 0,1` to run a sub
 | `pretrain` | `--method {jepa,yatc,et_bert}` (required), `--config` (required), `--fold all`, `--device auto`, `--feather`, `--manifest`, `--epochs`, `--output-dir` |
 | `evaluate` | `--method {classical,jepa,vit_randinit,yatc,et_bert}` (required), `--config` (required), `--fold all`, `--device auto`, `--feather`, `--manifest`, `--output-dir` |
 | `export-upstream` | `--config configs/data.yaml`, `--fold 0`, `--format {et_bert_tsv,yatc_mfr}` (required), `--out-dir outputs/upstream_export`, `--feather`, `--manifest` |
+| `run-all` | `--config configs/experiment.yaml`, `--feather`, `--manifest`, `--fold`, `--device`, `--epochs`, `--output-dir`, `--no-resume` |
 
-`--fold` on `pretrain` and `evaluate` accepts a single integer (`0`), a comma-separated list (`0,2`), or `all`. `--device` accepts `auto`, `cpu`, or `cuda` (or any PyTorch device string).
+`--fold` on `pretrain`, `evaluate`, and `run-all` accepts a single integer (`0`), a comma-separated list (`0,2`), or `all`. `--device` accepts `auto`, `cpu`, or `cuda` (or any PyTorch device string). On `run-all`, omitted `--fold`, `--device`, and `--output-dir` fall back to `configs/experiment.yaml`; `--no-resume` forces `resume=False`.
 
 ## Outputs and Metrics
 
@@ -129,6 +171,9 @@ Use `--epochs N` for short smoke tests or `--fold 0` / `--fold 0,1` to run a sub
 | `evaluate` (subset folds) | `{output_dir}/{method}_fold_{slug}_records.json`, `{output_dir}/{method}_fold_{slug}_summary.json` | Same schema, where `{slug}` joins selected folds with `_` (e.g., `0` or `0_2`). |
 | `export-upstream` | `{out_dir}/fold{k}_et_bert_tsv/{train,test}_dataset.tsv` | TSV with header `label\ttext_a` for upstream ET-BERT. |
 | `export-upstream` | `{out_dir}/fold{k}_yatc_mfr/{train,test}_mfr.npz` | Compressed `.npz` with `grids` (`(N, 1, 40, 40)` `float32`), `labels`, and `flow_ids`. |
+| `run-all` | `{output_dir}/splits.json` | Frozen fold manifest (override via `--manifest` or `manifest_path` in `configs/experiment.yaml`). |
+| `run-all` | `{output_dir}/{algorithm}/` | Per-algorithm checkpoints, records, and summary JSON files. |
+| `run-all` | `{output_dir}/all_methods_summary.{json,csv}` | Combined aggregated summaries across all enabled algorithms (written atomically), plus a Markdown table on stdout. |
 
 Default `output_dir` values match each config: `outputs/jepa`, `outputs/yatc`, `outputs/et_bert`, and `outputs/classical`.
 

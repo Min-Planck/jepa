@@ -95,10 +95,9 @@ def _validate_checkpoint_provenance(
         raise ValueError(
             f"Checkpoint method mismatch: expected {method!r}, got {ckpt.get('method')!r}"
         )
-    if ckpt.get("fold_id") != fold_id:
-        raise ValueError(
-            f"Checkpoint fold_id mismatch: expected {fold_id}, got {ckpt.get('fold_id')!r}"
-        )
+    raw_fold = ckpt.get("fold_id")
+    if isinstance(raw_fold, bool) or not isinstance(raw_fold, int) or raw_fold != fold_id:
+        raise ValueError(f"Checkpoint fold_id mismatch: expected {fold_id}, got {raw_fold!r}")
     if ckpt.get("dataset_hash") != dataset_hash:
         raise ValueError(
             f"Checkpoint dataset_hash mismatch: expected {dataset_hash!r}, "
@@ -196,9 +195,11 @@ def run_evaluate(
     feather_override: str | Path | Sequence[str | Path] | None = None,
     manifest_override: str | None = None,
     output_dir_override: str | None = None,
+    data_config_override: str | Path | None = None,
 ) -> tuple[list[RunRecord], list[dict]]:
     cfg = load_yaml_config(config_path)
-    data_cfg = load_yaml_config(cfg["data_config"])
+    data_cfg_path = data_config_override if data_config_override is not None else cfg["data_config"]
+    data_cfg = load_yaml_config(data_cfg_path)
     feather_path = feather_override if feather_override is not None else data_cfg["feather_path"]
     manifest_path = manifest_override or data_cfg["manifest_path"]
     quic_labels = tuple(int(x) for x in data_cfg.get("quic_labels", [1, 2]))

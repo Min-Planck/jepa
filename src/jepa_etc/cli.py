@@ -6,6 +6,7 @@ from jepa_etc.runners.evaluate import run_evaluate
 from jepa_etc.runners.export_upstream import run_export_upstream
 from jepa_etc.runners.prepare_splits import run_prepare_splits
 from jepa_etc.runners.pretrain import run_pretrain
+from jepa_etc.runners.run_all import run_all_experiments
 
 
 def _normalize_feather_arg(feather_args: list[str] | None) -> str | list[str] | None:
@@ -66,6 +67,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--feather", action="extend", nargs="+", default=None)
     p_exp.add_argument("--manifest", default=None)
 
+    p_all = sub.add_parser(
+        "run-all",
+        help="Run enabled algorithms from an experiment YAML with resume and combined summaries",
+    )
+    p_all.add_argument("--config", default="configs/experiment.yaml")
+    p_all.add_argument("--feather", action="extend", nargs="+", default=None)
+    p_all.add_argument("--manifest", default=None)
+    p_all.add_argument("--fold", default=None)
+    p_all.add_argument("--device", default=None)
+    p_all.add_argument("--epochs", type=int, default=None)
+    p_all.add_argument("--output-dir", default=None)
+    p_all.add_argument("--no-resume", action="store_true")
+
     return parser
 
 
@@ -110,6 +124,17 @@ def main(argv: list[str] | None = None) -> None:
             out_dir=args.out_dir,
             feather_override=feather_override,
             manifest_override=args.manifest,
+        )
+    elif args.command == "run-all":
+        run_all_experiments(
+            experiment_config_path=args.config,
+            fold_arg=args.fold,
+            device_arg=args.device,
+            feather_override=feather_override,
+            manifest_override=args.manifest,
+            epochs_override=args.epochs,
+            output_dir_override=args.output_dir,
+            resume_override=False if args.no_resume else None,
         )
 
 
