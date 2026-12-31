@@ -43,14 +43,15 @@ python main.py evaluate --method jepa --config configs/jepa.yaml --fold all --de
 
 ## Dataset Format (`.feather`)
 
-Default path: `data/flows.feather` (configured in [configs/data.yaml](configs/data.yaml) or overridden with `--feather`).
+Default path: `data/flows.feather` (configured in [configs/data.yaml](configs/data.yaml) or overridden with `--feather`). Multiple `.feather` files can be combined before splitting by passing multiple paths (`--feather f1.feather f2.feather f3.feather`), a directory (`--feather data/`), or a YAML list for `feather_path` in [configs/data.yaml](configs/data.yaml).
 
 | Requirement | Default / Rule |
 | --- | --- |
 | Flow ID column | `flow_id` (`flow_id_col`); non-null, non-bool, integer-valued (or integer-convertible finite values). |
 | Label column | `Label` (`label_col`); non-null, non-bool, integer-valued (or integer-convertible finite values). |
-| Byte columns | Exactly `bytes_per_packet` (`256`) additional columns with numeric values in `[0, 255]`. Infinities raise an error; `NaN` is replaced with `0`. |
-| Flow shaping | Rows are grouped by `flow_id`. Each flow keeps the first `packets_per_flow` (`20`) packets and zero-pads shorter flows to `(20, 256)` (`uint8`). |
+| Byte columns | Exactly `bytes_per_packet` (`256`) additional columns with numeric values in `[0, 255]`. When loading multiple files, byte column names and order must match. Infinities raise an error; `NaN` is replaced with `0`. |
+| Flow shaping | Rows are grouped by `flow_id` within each file. Each flow keeps the first `packets_per_flow` (`20`) packets and zero-pads shorter flows to `(20, 256)` (`uint8`). |
+| Multi-file IDs | For a single file, original `flow_id` values are preserved. For multiple files, paths are sorted canonically by filename so explicit file lists match directory mode regardless of argument order, and each file's grouped valid flows receive deterministic globally unique IDs (`0..N_valid-1`, excluding dropped inconsistent `flow_id` groups) so repeated `flow_id` values across files stay distinct before byte-level deduplication. |
 | Deduplication | `flow_id` groups with inconsistent labels are dropped. Across flows, exact duplicate packet tensors with the same label keep the first occurrence (sorted by `flow_id`); conflicting labels drop all copies. |
 
 `prepare-splits` saves a deterministic BLAKE2b `dataset_hash` in `splits.json`. Subsequent commands validate this hash and reject mismatched datasets or checkpoints.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -16,12 +17,12 @@ def run_export_upstream(
     fold_id: int,
     export_format: str,
     out_dir: str | Path,
-    feather_override: str | None = None,
+    feather_override: str | Path | Sequence[str | Path] | None = None,
     manifest_override: str | None = None,
 ) -> Path:
     """Export one frozen fold to ET-BERT .tsv or YaTC MFR .npz for upstream parity checks."""
     cfg = load_yaml_config(data_config_path)
-    feather_path = feather_override or cfg["feather_path"]
+    feather_path = feather_override if feather_override is not None else cfg["feather_path"]
     manifest_path = manifest_override or cfg["manifest_path"]
 
     dataset, _ = load_feather_flows(

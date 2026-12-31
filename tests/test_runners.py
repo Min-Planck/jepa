@@ -482,3 +482,167 @@ def test_jepa_diag_grids_samples_beyond_prefix_256(tmp_path: Path) -> None:
     )
     history = json.loads((out_dir / "jepa_fold0_history.json").read_text(encoding="utf-8"))
     assert history[0]["embed_std_mean"] > 0.0
+
+
+def test_cli_multi_feather_end_to_end_prepare_pretrain_evaluate(tmp_path: Path) -> None:
+    from jepa_etc.types import FoldManifest
+
+    paths = _write_synthetic_project(tmp_path)
+    parts_dir = tmp_path / "parts"
+    parts_dir.mkdir()
+    rng = np.random.default_rng(7)
+    n_packets = 6
+    n_bytes = 32
+    cols = [f"b{i}" for i in range(n_bytes)]
+
+    feather_files: list[Path] = []
+    for part_idx, lbl in enumerate((0, 1, 2)):
+        rows = []
+        # Reuse identical flow_id=1..8 in every file to verify cross-file isolation.
+        for fid in range(1, 9):
+            for p in range(n_packets):
+                vals = rng.integers(1, 255, size=n_bytes, dtype=np.uint8)
+                vals[0] = np.uint8(lbl * 60 + 10)
+                vals[1] = np.uint8(p + 1)
+                rows.append(
+                    {
+                        "flow_id": fid,
+                        "Label": lbl,
+                        **{c: float(vals[i]) for i, c in enumerate(cols)},
+                    }
+                )
+        fp = parts_dir / f"part_{part_idx}.feather"
+        pd.DataFrame(rows).to_feather(fp)
+        feather_files.append(fp)
+
+    f1, f2, f3 = feather_files
+    manifest_list = tmp_path / "manifest_list.json"
+    manifest_dir = tmp_path / "manifest_dir.json"
+    manifest_yaml = tmp_path / "manifest_yaml.json"
+    out_dir = tmp_path / "multi_jepa"
+
+    cli_main(
+        [
+            "prepare-splits",
+            "--config",
+            str(paths["data_cfg"]),
+            "--feather",
+            str(f1),
+            str(f2),
+            str(f3),
+            "--manifest",
+            str(manifest_list),
+        ]
+    )
+    m_list = FoldManifest.load(manifest_list)
+    assert m_list.n_raw_flows == 24
+    assert m_list.n_dedup_flows == 24
+    assert m_list.source_path == "; ".join(str(p.resolve()) for p in feather_files)
+
+    cli_main(
+        [
+            "prepare-splits",
+            "--config",
+            str(paths["data_cfg"]),
+            "--feather",
+            str(parts_dir),
+            "--manifest",
+            str(manifest_dir),
+        ]
+    )
+    m_dir = FoldManifest.load(manifest_dir)
+    assert m_dir.dataset_hash == m_list.dataset_hash
+
+    yaml_data_cfg = yaml.safe_load(paths["data_cfg"].read_text(encoding="utf-8"))
+    yaml_data_cfg["feather_path"] = [str(p) for p in feather_files]
+    yaml_data_cfg["manifest_path"] = str(manifest_yaml)
+    multi_data_cfg_path = tmp_path / "data_multi.yaml"
+    multi_data_cfg_path.write_text(yaml.safe_dump(yaml_data_cfg), encoding="utf-8")
+    cli_main(["prepare-splits", "--config", str(multi_data_cfg_path)])
+    m_yaml = FoldManifest.load(manifest_yaml)
+    assert m_yaml.dataset_hash == m_list.dataset_hash
+
+    cli_main(
+        [
+            "pretrain",
+            "--method",
+            "jepa",
+            "--config",
+            str(paths["jepa_cfg"]),
+            "--fold",
+            "0",
+            "--device",
+            "cpu",
+            "--feather",
+            str(f1),
+            str(f2),
+            str(f3),
+            "--manifest",
+            str(manifest_list),
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    cli_main(
+        [
+            "evaluate",
+            "--method",
+            "jepa",
+            "--config",
+            str(paths["jepa_cfg"]),
+            "--fold",
+            "0",
+            "--device",
+            "cpu",
+            "--feather",
+            str(f1),
+            str(f2),
+            str(f3),
+            "--manifest",
+            str(manifest_list),
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    assert (out_dir / "jepa_fold0.pt").is_file()
+    assert (out_dir / "jepa_fold_0_records.json").is_file()
+    assert (out_dir / "jepa_fold_0_summary.json").is_file()
+
+    manifest_repeated = tmp_path / "manifest_repeated.json"
+    cli_main(
+        [
+            "prepare-splits",
+            "--config",
+            str(paths["data_cfg"]),
+            "--feather",
+            str(f1),
+            "--feather",
+            str(f2),
+            "--feather",
+            str(f3),
+            "--manifest",
+            str(manifest_repeated),
+        ]
+    )
+    m_repeated = FoldManifest.load(manifest_repeated)
+    assert m_repeated.n_raw_flows == 24
+    assert m_repeated.n_dedup_flows == 24
+    assert m_repeated.dataset_hash == m_list.dataset_hash
+    assert m_repeated.source_path == m_list.source_path
+
+
+def test_cli_repeated_feather_accumulates_all_subcommands() -> None:
+    from jepa_etc.cli import build_parser
+
+    parser = build_parser()
+    cases = [
+        ["prepare-splits"],
+        ["pretrain", "--method", "jepa", "--config", "configs/jepa.yaml"],
+        ["evaluate", "--method", "jepa", "--config", "configs/jepa.yaml"],
+        ["export-upstream", "--format", "yatc_mfr"],
+    ]
+    for base in cases:
+        args = parser.parse_args(
+            [*base, "--feather", "f0.feather", "--feather", "f1.feather", "--feather", "f2.feather"]
+        )
+        assert args.feather == ["f0.feather", "f1.feather", "f2.feather"]

@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from jepa_etc.data.loader import deduplicate_flows, load_feather_flows
+from jepa_etc.data.loader import deduplicate_flows, load_feather_flows, resolve_feather_paths
 from jepa_etc.data.splits import build_fold_manifest, validate_manifest_invariants
 from jepa_etc.types import FlowDataset, FoldManifest
 
@@ -321,3 +321,188 @@ def test_validate_manifest_invariants_hardened_checks() -> None:
     wrong_draws = replace(f0, finetune_draws={"0.5": [f0.finetune_draws["0.5"][0]]})
     with pytest.raises(ValueError, match="expected 2"):
         validate_manifest_invariants(dataset, replace(valid, folds=[wrong_draws, *valid.folds[1:]]))
+
+
+def _write_byte_feather(path: Path, rows: list[dict]) -> Path:
+    pd.DataFrame(rows).to_feather(path)
+    return path
+
+
+def test_resolve_feather_paths_single_dir_list_and_errors(tmp_path: Path) -> None:
+    parts_dir = tmp_path / "parts"
+    parts_dir.mkdir()
+    cols = [f"b{i}" for i in range(4)]
+    row = {"flow_id": 1, "Label": 0, **{c: 1.0 for c in cols}}
+    f_c = _write_byte_feather(parts_dir / "c.feather", [row])
+    f_a = _write_byte_feather(parts_dir / "a.feather", [row])
+    f_b = _write_byte_feather(parts_dir / "b.feather", [row])
+    (parts_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+
+    assert resolve_feather_paths(f_a) == [f_a.resolve()]
+    assert resolve_feather_paths(parts_dir) == [f_a.resolve(), f_b.resolve(), f_c.resolve()]
+    assert resolve_feather_paths([f_c, f_a, f_b]) == [
+        f_a.resolve(),
+        f_b.resolve(),
+        f_c.resolve(),
+    ]
+
+    with pytest.raises(FileNotFoundError):
+        resolve_feather_paths(tmp_path / "missing.feather")
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    (empty_dir / "readme.txt").write_text("none", encoding="utf-8")
+    with pytest.raises(ValueError, match="No .feather files"):
+        resolve_feather_paths(empty_dir)
+
+    with pytest.raises(ValueError, match="No .feather"):
+        resolve_feather_paths([])
+
+    with pytest.raises(FileNotFoundError, match="not found"):
+        resolve_feather_paths([f_a, tmp_path / "missing.feather"])
+
+    with pytest.raises(ValueError, match="directory"):
+        resolve_feather_paths([parts_dir])
+
+    with pytest.raises(ValueError, match="directory"):
+        resolve_feather_paths([f_a, parts_dir])
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        resolve_feather_paths([f_a, f_a])
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        resolve_feather_paths([f_a, parts_dir / ".." / "parts" / "a.feather"])
+
+    for bad_input in ("", "   ", ["a.feather", ""], {"a.feather": 1}, None, 123, b"abc", [123]):
+        with pytest.raises(ValueError):
+            resolve_feather_paths(bad_input)  # type: ignore[arg-type]
+
+
+def test_load_feather_flows_combines_three_files_without_flow_id_collisions(
+    tmp_path: Path,
+) -> None:
+    parts_dir = tmp_path / "parts"
+    parts_dir.mkdir()
+    n_bytes = 4
+    cols = [f"b{i}" for i in range(n_bytes)]
+
+    def _row(fid: int, lbl: int, val: int) -> dict:
+        return {"flow_id": fid, "Label": lbl, **{c: float(val + i) for i, c in enumerate(cols)}}
+
+    part_a = _write_byte_feather(
+        parts_dir / "part_a.feather",
+        [
+            _row(1, 0, 10),
+            _row(1, 0, 11),
+            _row(2, 1, 20),
+            _row(3, 1, 30),
+            _row(9, 0, 90),
+            _row(9, 1, 91),
+        ],
+    )
+    part_b = _write_byte_feather(
+        parts_dir / "part_b.feather",
+        [
+            _row(1, 1, 40),
+            _row(1, 1, 41),
+            _row(2, 1, 20),
+            _row(4, 2, 30),
+        ],
+    )
+    part_c = _write_byte_feather(
+        parts_dir / "part_c.feather",
+        [
+            _row(1, 2, 50),
+            _row(2, 2, 60),
+            _row(2, 2, 61),
+        ],
+    )
+
+    ds_list, stats_list = load_feather_flows(
+        feather_path=[part_a, part_b, part_c],
+        packets_per_flow=2,
+        bytes_per_packet=n_bytes,
+        deduplicate=True,
+    )
+    ds_rev, stats_rev = load_feather_flows(
+        feather_path=[part_c, part_b, part_a],
+        packets_per_flow=2,
+        bytes_per_packet=n_bytes,
+        deduplicate=True,
+    )
+    ds_dir, stats_dir = load_feather_flows(
+        feather_path=parts_dir,
+        packets_per_flow=2,
+        bytes_per_packet=n_bytes,
+        deduplicate=True,
+    )
+
+    from jepa_etc.data.splits import compute_dataset_hash
+
+    assert stats_list == stats_rev == stats_dir
+    assert stats_list.n_raw_flows == 9
+    assert stats_list.n_dedup_flows == 5
+    assert stats_list.n_exact_duplicates_removed == 1
+    assert stats_list.n_conflicting_flows_removed == 3
+    assert ds_list.flow_ids.tolist() == [0, 1, 3, 6, 7]
+    assert ds_list.labels.tolist() == [0, 1, 1, 2, 2]
+    assert ds_list.packets[0, 0, 0] == 10
+    assert ds_list.packets[0, 1, 0] == 11
+    assert ds_list.packets[2, 0, 0] == 40
+    assert ds_list.packets[2, 1, 0] == 41
+    assert ds_list.packets[3, 0, 0] == 50
+    assert np.all(ds_list.packets[3, 1] == 0)
+    assert np.array_equal(ds_list.flow_ids, ds_dir.flow_ids)
+    assert np.array_equal(ds_list.packets, ds_dir.packets)
+    assert np.array_equal(ds_list.labels, ds_dir.labels)
+    assert np.array_equal(ds_rev.flow_ids, ds_list.flow_ids)
+    assert np.array_equal(ds_rev.packets, ds_list.packets)
+    assert np.array_equal(ds_rev.labels, ds_list.labels)
+    assert (
+        compute_dataset_hash(ds_rev)
+        == compute_dataset_hash(ds_list)
+        == compute_dataset_hash(ds_dir)
+    )
+
+    ds_raw, stats_raw = load_feather_flows(
+        feather_path=[part_a, part_b, part_c],
+        packets_per_flow=2,
+        bytes_per_packet=n_bytes,
+        deduplicate=False,
+    )
+    assert stats_raw.n_raw_flows == 9
+    assert stats_raw.n_dedup_flows == 8
+    assert stats_raw.n_conflicting_flows_removed == 1
+    assert ds_raw.flow_ids.tolist() == list(range(8))
+
+    ds_single, _ = load_feather_flows(
+        feather_path=part_c,
+        packets_per_flow=2,
+        bytes_per_packet=n_bytes,
+        deduplicate=True,
+    )
+    assert ds_single.flow_ids.tolist() == [1, 2]
+
+
+def test_load_feather_flows_rejects_mismatched_byte_columns(tmp_path: Path) -> None:
+    cols_a = ["b0", "b1", "b2", "b3"]
+    cols_renamed = ["b0", "b1", "b2", "b_alt"]
+    cols_reordered = ["b0", "b2", "b1", "b3"]
+
+    f_a = _write_byte_feather(
+        tmp_path / "a.feather", [{"flow_id": 1, "Label": 0, **{c: 1.0 for c in cols_a}}]
+    )
+    f_renamed = _write_byte_feather(
+        tmp_path / "renamed.feather",
+        [{"flow_id": 1, "Label": 0, **{c: 2.0 for c in cols_renamed}}],
+    )
+    f_reordered = _write_byte_feather(
+        tmp_path / "reordered.feather",
+        [{"flow_id": 1, "Label": 0, **{c: 3.0 for c in cols_reordered}}],
+    )
+
+    with pytest.raises(ValueError, match="Byte column mismatch"):
+        load_feather_flows([f_a, f_renamed], packets_per_flow=2, bytes_per_packet=4)
+
+    with pytest.raises(ValueError, match="Byte column mismatch"):
+        load_feather_flows([f_a, f_reordered], packets_per_flow=2, bytes_per_packet=4)

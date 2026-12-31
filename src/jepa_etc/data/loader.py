@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -85,18 +86,72 @@ def _validate_int_column(series: pd.Series, col_name: str) -> np.ndarray:
     return arr.astype(np.int64)
 
 
-def load_feather_flows(
-    feather_path: str | Path,
-    flow_id_col: str = "flow_id",
-    label_col: str = "Label",
-    packets_per_flow: int = 20,
-    bytes_per_packet: int = 256,
-    deduplicate: bool = True,
-) -> tuple[FlowDataset, DedupStats]:
-    path = Path(feather_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Feather dataset not found: {path}")
+def resolve_feather_paths(feather_path: str | Path | Sequence[str | Path]) -> list[Path]:
+    """Resolve a single .feather file, directory of .feather files, or explicit file sequence."""
+    if isinstance(feather_path, (str, Path)):
+        if isinstance(feather_path, str) and not feather_path.strip():
+            raise ValueError("Feather dataset path must not be empty")
+        path = Path(feather_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Feather dataset not found: {path}")
+        if path.is_dir():
+            paths = sorted(
+                (p for p in path.iterdir() if p.is_file() and p.suffix.lower() == ".feather"),
+                key=lambda p: (p.name.lower(), str(p.resolve())),
+            )
+            if not paths:
+                raise ValueError(f"No .feather files found in directory: {path}")
+            return [p.resolve() for p in paths]
+        if not path.is_file():
+            raise ValueError(f"Feather dataset path is not a file: {path}")
+        return [path.resolve()]
 
+    if not isinstance(feather_path, Sequence) or isinstance(
+        feather_path, (str, bytes, bytearray, Path)
+    ):
+        raise ValueError(
+            "feather_path must be a str, Path, or sequence of str/Path, "
+            f"got {type(feather_path).__name__}"
+        )
+
+    entries = list(feather_path)
+    if not entries:
+        raise ValueError("No .feather dataset paths provided")
+
+    for entry in entries:
+        if not isinstance(entry, (str, Path)):
+            raise ValueError(
+                f"Feather dataset entries must be str or Path, got {type(entry).__name__}"
+            )
+        if isinstance(entry, str) and not entry.strip():
+            raise ValueError("Feather dataset path must not be empty")
+
+    resolved_paths: list[Path] = []
+    seen: set[Path] = set()
+    for entry in entries:
+        path = Path(entry)
+        if not path.exists():
+            raise FileNotFoundError(f"Feather dataset not found: {path}")
+        if path.is_dir():
+            raise ValueError(f"Expected a .feather file path, got directory: {path}")
+        if not path.is_file():
+            raise ValueError(f"Feather dataset path is not a file: {path}")
+        resolved = path.resolve()
+        if resolved in seen:
+            raise ValueError(f"Duplicate feather dataset path: {resolved}")
+        seen.add(resolved)
+        resolved_paths.append(resolved)
+    resolved_paths.sort(key=lambda p: (p.name.lower(), str(p.resolve())))
+    return resolved_paths
+
+
+def _load_single_feather_flows(
+    path: Path,
+    flow_id_col: str,
+    label_col: str,
+    packets_per_flow: int,
+    bytes_per_packet: int,
+) -> tuple[list[int], list[np.ndarray], list[int], int, list[str]]:
     df = pd.read_feather(path)
     if flow_id_col not in df.columns or label_col not in df.columns:
         raise ValueError(
@@ -149,10 +204,60 @@ def load_feather_flows(
     if not grouped_ids:
         raise ValueError(f"No valid flows found in {path}")
 
+    return grouped_ids, grouped_packets, grouped_labels, inconsistent_flow_ids, byte_cols
+
+
+def load_feather_flows(
+    feather_path: str | Path | Sequence[str | Path],
+    flow_id_col: str = "flow_id",
+    label_col: str = "Label",
+    packets_per_flow: int = 20,
+    bytes_per_packet: int = 256,
+    deduplicate: bool = True,
+) -> tuple[FlowDataset, DedupStats]:
+    paths = resolve_feather_paths(feather_path)
+
+    all_ids: list[int] = []
+    all_packets: list[np.ndarray] = []
+    all_labels: list[int] = []
+    inconsistent_flow_ids = 0
+    expected_byte_cols: list[str] | None = None
+
+    for path in paths:
+        g_ids, g_packets, g_labels, n_inconsistent, byte_cols = _load_single_feather_flows(
+            path=path,
+            flow_id_col=flow_id_col,
+            label_col=label_col,
+            packets_per_flow=packets_per_flow,
+            bytes_per_packet=bytes_per_packet,
+        )
+        if expected_byte_cols is None:
+            expected_byte_cols = byte_cols
+        elif byte_cols != expected_byte_cols:
+            diff_idx = next(
+                i
+                for i, (exp, got) in enumerate(zip(expected_byte_cols, byte_cols, strict=True))
+                if exp != got
+            )
+            raise ValueError(
+                f"Byte column mismatch in {path} at index {diff_idx}: "
+                f"expected {expected_byte_cols[diff_idx]!r}, got {byte_cols[diff_idx]!r}"
+            )
+        if len(paths) == 1:
+            all_ids.extend(g_ids)
+        all_packets.extend(g_packets)
+        all_labels.extend(g_labels)
+        inconsistent_flow_ids += n_inconsistent
+
+    flow_ids = (
+        np.asarray(all_ids, dtype=np.int64)
+        if len(paths) == 1
+        else np.arange(len(all_packets), dtype=np.int64)
+    )
     raw_dataset = FlowDataset(
-        flow_ids=np.asarray(grouped_ids, dtype=np.int64),
-        packets=np.stack(grouped_packets, axis=0),
-        labels=np.asarray(grouped_labels, dtype=np.int64),
+        flow_ids=flow_ids,
+        packets=np.stack(all_packets, axis=0),
+        labels=np.asarray(all_labels, dtype=np.int64),
     )
 
     if not deduplicate:

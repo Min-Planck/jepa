@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -192,13 +193,13 @@ def run_evaluate(
     config_path: str | Path,
     fold_arg: str = "all",
     device_arg: str = "auto",
-    feather_override: str | None = None,
+    feather_override: str | Path | Sequence[str | Path] | None = None,
     manifest_override: str | None = None,
     output_dir_override: str | None = None,
 ) -> tuple[list[RunRecord], list[dict]]:
     cfg = load_yaml_config(config_path)
     data_cfg = load_yaml_config(cfg["data_config"])
-    feather_path = feather_override or data_cfg["feather_path"]
+    feather_path = feather_override if feather_override is not None else data_cfg["feather_path"]
     manifest_path = manifest_override or data_cfg["manifest_path"]
     quic_labels = tuple(int(x) for x in data_cfg.get("quic_labels", [1, 2]))
 

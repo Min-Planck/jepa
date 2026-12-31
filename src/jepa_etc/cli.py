@@ -8,6 +8,12 @@ from jepa_etc.runners.prepare_splits import run_prepare_splits
 from jepa_etc.runners.pretrain import run_pretrain
 
 
+def _normalize_feather_arg(feather_args: list[str] | None) -> str | list[str] | None:
+    if not feather_args:
+        return None
+    return feather_args[0] if len(feather_args) == 1 else feather_args
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jepa-etc",
@@ -17,7 +23,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_splits = sub.add_parser("prepare-splits", help="Deduplicate .feather and freeze fold splits")
     p_splits.add_argument("--config", default="configs/data.yaml")
-    p_splits.add_argument("--feather", default=None, help="Override .feather dataset path")
+    p_splits.add_argument(
+        "--feather",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="Override .feather file(s) or directory path",
+    )
     p_splits.add_argument("--manifest", default=None, help="Override output manifest JSON path")
 
     p_pre = sub.add_parser("pretrain", help="Pre-train an SSL model strictly on D_unlabel")
@@ -25,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--config", required=True)
     p_pre.add_argument("--fold", default="all", help="Fold index, comma-list, or 'all'")
     p_pre.add_argument("--device", default="auto", help="'auto', 'cpu', or 'cuda'")
-    p_pre.add_argument("--feather", default=None)
+    p_pre.add_argument("--feather", action="extend", nargs="+", default=None)
     p_pre.add_argument("--manifest", default=None)
     p_pre.add_argument("--epochs", type=int, default=None)
     p_pre.add_argument("--output-dir", default=None, help="Override output directory")
@@ -39,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--config", required=True)
     p_eval.add_argument("--fold", default="all")
     p_eval.add_argument("--device", default="auto")
-    p_eval.add_argument("--feather", default=None)
+    p_eval.add_argument("--feather", action="extend", nargs="+", default=None)
     p_eval.add_argument("--manifest", default=None)
     p_eval.add_argument("--output-dir", default=None, help="Override output directory")
 
@@ -51,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--fold", type=int, default=0)
     p_exp.add_argument("--format", required=True, choices=["et_bert_tsv", "yatc_mfr"])
     p_exp.add_argument("--out-dir", default="outputs/upstream_export")
-    p_exp.add_argument("--feather", default=None)
+    p_exp.add_argument("--feather", action="extend", nargs="+", default=None)
     p_exp.add_argument("--manifest", default=None)
 
     return parser
@@ -61,10 +73,12 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    feather_override = _normalize_feather_arg(args.feather)
+
     if args.command == "prepare-splits":
         run_prepare_splits(
             data_config_path=args.config,
-            feather_override=args.feather,
+            feather_override=feather_override,
             manifest_override=args.manifest,
         )
     elif args.command == "pretrain":
@@ -73,7 +87,7 @@ def main(argv: list[str] | None = None) -> None:
             config_path=args.config,
             fold_arg=args.fold,
             device_arg=args.device,
-            feather_override=args.feather,
+            feather_override=feather_override,
             manifest_override=args.manifest,
             epochs_override=args.epochs,
             output_dir_override=args.output_dir,
@@ -84,7 +98,7 @@ def main(argv: list[str] | None = None) -> None:
             config_path=args.config,
             fold_arg=args.fold,
             device_arg=args.device,
-            feather_override=args.feather,
+            feather_override=feather_override,
             manifest_override=args.manifest,
             output_dir_override=args.output_dir,
         )
@@ -94,7 +108,7 @@ def main(argv: list[str] | None = None) -> None:
             fold_id=args.fold,
             export_format=args.format,
             out_dir=args.out_dir,
-            feather_override=args.feather,
+            feather_override=feather_override,
             manifest_override=args.manifest,
         )
 
